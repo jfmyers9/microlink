@@ -383,6 +383,9 @@ struct microlink_s {
 
     /* WireGuard netif (owned exclusively by wg_mgr task) */
     void *wg_netif;
+    volatile uint32_t wg_handshake_request;
+    volatile uint32_t wg_wait_peer_ip;
+    volatile uint32_t wg_ready_peer_ip;
 
     /* Peers (owned exclusively by wg_mgr task) */
     ml_peer_t peers[ML_MAX_PEERS];

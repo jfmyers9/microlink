@@ -315,6 +315,16 @@ uint16_t microlink_udp_get_local_port(const microlink_udp_socket_t *sock);
 typedef struct microlink_tcp_socket microlink_tcp_socket_t;
 
 /**
+ * @brief Establish the WireGuard session for a peer without opening a socket
+ * @param ml Handle
+ * @param dest_ip Destination VPN IP (host byte order)
+ * @param timeout_ms Handshake timeout in ms (0 = default 15s)
+ * @return ESP_OK when the peer session is ready, ESP_ERR_TIMEOUT otherwise
+ */
+esp_err_t microlink_prepare_peer(microlink_t *ml, uint32_t dest_ip,
+                                  uint32_t timeout_ms);
+
+/**
  * @brief Connect TCP to a peer over the VPN tunnel
  * @param ml Handle
  * @param dest_ip Destination VPN IP (host byte order)

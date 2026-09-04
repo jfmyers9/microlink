@@ -35,6 +35,25 @@ struct microlink_tcp_socket {
  * Public API
  * ========================================================================== */
 
+esp_err_t microlink_prepare_peer(microlink_t *ml, uint32_t dest_ip,
+                                  uint32_t timeout_ms) {
+    if (!ml || dest_ip == 0) return ESP_ERR_INVALID_ARG;
+    if (ml->state != ML_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
+
+    esp_err_t err = ml_wg_mgr_trigger_handshake(ml, dest_ip);
+    if (err != ESP_OK) return err;
+    ml_wg_mgr_send_cmm(ml, dest_ip);
+
+    uint32_t wait_ms = 0;
+    const uint32_t max_wait = timeout_ms > 0 ? timeout_ms : 15000;
+    while (!ml_wg_mgr_peer_is_up(ml, dest_ip) && wait_ms < max_wait) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        wait_ms += 250;
+    }
+
+    return ml_wg_mgr_peer_is_up(ml, dest_ip) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
 microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,
                                                 uint16_t dest_port,
                                                 uint32_t timeout_ms) {
