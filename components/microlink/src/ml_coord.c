@@ -86,12 +86,14 @@ static int hex_to_bytes(const char *hex, uint8_t *bytes, size_t max_len) {
  * ========================================================================== */
 
 static int coord_send(microlink_t *ml, const uint8_t *data, size_t len) {
+    if (ml_shutdown_requested(ml)) return -1;
     /* Set send timeout to prevent indefinite blocking (v1 uses MSG_DONTWAIT) */
-    struct timeval snd_tv = { .tv_sec = 5, .tv_usec = 0 };
+    struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
     ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
     size_t sent = 0;
     while (sent < len) {
+        if (ml_shutdown_requested(ml)) return -1;
         int n = ml_send(ml->coord_sock, data + sent, len - sent, 0);
         if (n <= 0) {
             ESP_LOGE(TAG, "coord_send failed: sent=%d/%d n=%d errno=%d",
@@ -106,9 +108,31 @@ static int coord_send(microlink_t *ml, const uint8_t *data, size_t len) {
 static int coord_recv(microlink_t *ml, uint8_t *buf, size_t len) {
     size_t recvd = 0;
     int retries = 0;
+    uint32_t timeout_ms = ml->coord_recv_timeout_ms ? ml->coord_recv_timeout_ms : 10000;
     while (recvd < len) {
+        int ready = ml_wait_readable(ml, ml->coord_sock, recvd == 0 ? timeout_ms : 200);
+        if (ready < 0) return -1;
+        if (ready == 0) {
+            if (recvd == 0) {
+                /* No data consumed yet — timeout is fine, caller can retry */
+                errno = EAGAIN;
+                return -1;
+            }
+            if (++retries > 15) {  /* ~3 seconds */
+                ESP_LOGE(TAG, "coord_recv partial timeout: %d/%d bytes",
+                         (int)recvd, (int)len);
+                return -1;
+            }
+            continue;
+        }
         int n = ml_recv(ml->coord_sock, buf + recvd, len - recvd, 0);
-        if (n <= 0) {
+        if (n == 0) {
+            errno = ECONNRESET;
+            ESP_LOGE(TAG, "coord_recv peer closed connection (recvd %d/%d)",
+                     (int)recvd, (int)len);
+            return -1;
+        }
+        if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 if (recvd == 0) {
                     /* No data consumed yet — timeout is fine, caller can retry */
@@ -116,7 +140,7 @@ static int coord_recv(microlink_t *ml, uint8_t *buf, size_t len) {
                 }
                 /* Partial data consumed — we MUST finish this read or the
                  * Noise frame stream will be misaligned. Retry with backoff. */
-                if (++retries > 300) {  /* ~3 seconds */
+                if (++retries > 300 || ml_shutdown_requested(ml)) {  /* ~3 seconds */
                     ESP_LOGE(TAG, "coord_recv partial timeout: %d/%d bytes",
                              (int)recvd, (int)len);
                     return -1;
@@ -191,7 +215,7 @@ static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
      * with errno==EAGAIN if recvd==0 on first byte). */
     int payload_retries = 0;
     while (coord_recv(ml, ciphertext, ct_len) < 0) {
-        if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++payload_retries <= 300) {
+        if (!ml_shutdown_requested(ml) && (errno == EAGAIN || errno == EWOULDBLOCK) && ++payload_retries <= 300) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
@@ -220,6 +244,7 @@ static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
  * ========================================================================== */
 
 static int do_tcp_connect(microlink_t *ml) {
+    if (ml_shutdown_requested(ml)) return -1;
     int64_t t_start = esp_timer_get_time();
 
     ESP_LOGI(TAG, "Resolving %s...", CTRL_HOST(ml));
@@ -229,6 +254,10 @@ static int do_tcp_connect(microlink_t *ml) {
 
     if (ml_getaddrinfo(CTRL_HOST(ml), "80", &hints, &res) != 0 || !res) {
         ESP_LOGE(TAG, "DNS resolve failed for %s", CTRL_HOST(ml));
+        return -1;
+    }
+    if (ml_shutdown_requested(ml)) {
+        ml_freeaddrinfo(res);
         return -1;
     }
 
@@ -242,10 +271,12 @@ static int do_tcp_connect(microlink_t *ml) {
         return -1;
     }
 
-    /* Socket timeouts */
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    /* Short socket I/O floor; full budgets are enforced in ml_wait_readable. */
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
+    ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    ml->coord_recv_timeout_ms = 10000;
 
     /* TCP keepalive (critical for NAT traversal) */
     int keepalive = 1;
@@ -259,7 +290,7 @@ static int do_tcp_connect(microlink_t *ml) {
 
     ESP_LOGI(TAG, "Connecting to %s:80...", CTRL_HOST(ml));
 
-    if (ml_connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
+    if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, 10000) < 0) {
         ESP_LOGE(TAG, "TCP connect failed: %d", errno);
         ml_close_sock(sock);
         ml_freeaddrinfo(res);
@@ -334,6 +365,11 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     uint8_t *resp = ml_psram_malloc(2048);
     if (!resp) return -1;
 
+    if (ml_wait_readable(ml, ml->coord_sock, 10000) <= 0) {
+        ESP_LOGE(TAG, "Handshake recv timed out or canceled (errno=%d)", errno);
+        free(resp);
+        return -1;
+    }
     int total = ml_recv(ml->coord_sock, resp, 2047, 0);
     if (total <= 0) {
         ESP_LOGE(TAG, "Handshake recv failed: %d (errno=%d)", total, errno);
@@ -463,12 +499,9 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
          * Server sends EarlyNoise immediately after msg2, so they should
          * arrive within a few hundred ms even on slow cellular links. */
         ESP_LOGI(TAG, "No extra data in initial buffer, reading proactive frames from socket...");
-        struct timeval short_tv = { .tv_sec = 2, .tv_usec = 0 };
-        ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
-
         extra_data = ml_psram_malloc(1024);
         if (extra_data) {
-            int n = ml_recv(ml->coord_sock, extra_data, 1024, 0);
+            int n = ml_wait_readable(ml, ml->coord_sock, 2000) > 0 ? ml_recv(ml->coord_sock, extra_data, 1024, 0) : -1;
             if (n > 0) {
                 extra_len = n;
                 ESP_LOGI(TAG, "Read %d bytes of proactive frames from socket", extra_len);
@@ -480,9 +513,8 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
             }
         }
 
-        /* Restore normal recv timeout */
-        struct timeval normal_tv = { .tv_sec = 60, .tv_usec = 0 };
-        ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &normal_tv, sizeof(normal_tv));
+        /* Restore normal recv timeout budget */
+        ml->coord_recv_timeout_ms = 10000;
     }
 
     if (extra_data && extra_len > 0) {
@@ -809,7 +841,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
      * Scan each frame for H2 END_STREAM on stream 1 to break early
      * instead of blocking 60s waiting for more data that won't come. */
     bool got_register_end = false;
-    for (int frame_count = 0; frame_count < 10 && !got_register_end; frame_count++) {
+    for (int frame_count = 0; frame_count < 10 && !got_register_end && !ml_shutdown_requested(ml); frame_count++) {
         uint8_t *frame_buf = ml_psram_malloc(4096);
         if (!frame_buf) break;
 
@@ -1398,9 +1430,8 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     if (!resp_buf) { free(h2_recv); return -1; }
     size_t json_total = 0;
 
-    /* Set extended recv timeout for large MapResponse (60 seconds) */
-    struct timeval rcv_tv = { .tv_sec = 60, .tv_usec = 0 };
-    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    /* Set extended recv budget for large MapResponse (60 seconds, interruptible) */
+    ml->coord_recv_timeout_ms = 60000;
 
     uint64_t recv_start_ms = ml_get_time_ms();
     uint64_t last_progress_ms = recv_start_ms;
@@ -1411,7 +1442,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
      * response is complete — without this, we wait for the full recv timeout
      * (60s) before proceeding, which dominates connection time on cellular. */
     bool got_end_stream = false;
-    for (int read_count = 0; read_count < 200; read_count++) {
+    for (int read_count = 0; read_count < 200 && !ml_shutdown_requested(ml); read_count++) {
         uint8_t *frame_buf = ml_psram_malloc(65536);
         if (!frame_buf) break;
 
@@ -1482,9 +1513,8 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
         }
     }
 
-    /* Restore normal recv timeout (5 seconds for long-poll) */
-    rcv_tv.tv_sec = 5;
-    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    /* Restore normal recv timeout budget (5 seconds for long-poll) */
+    ml->coord_recv_timeout_ms = 5000;
 
     ESP_LOGI(TAG, "Accumulated %dKB of H2 data from Noise frames (%lums)",
              (int)(h2_total / 1024),
@@ -1995,9 +2025,8 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
     int sel = ml_select_fds(ml->coord_sock + 1, &readfds, NULL, NULL, &tv);
     if (sel <= 0) return 0;  /* No data available or error */
 
-    /* Data available — set short recv timeout for partial frame safety */
-    struct timeval tv_recv = { .tv_sec = 2, .tv_usec = 0 };
-    ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_recv, sizeof(tv_recv));
+    /* Data available — set short recv timeout budget for partial frame safety */
+    ml->coord_recv_timeout_ms = 2000;
 
     uint8_t *frame_buf = ml_psram_malloc(65536);
     if (!frame_buf) return 0;
@@ -2150,6 +2179,7 @@ void ml_coord_task(void *arg) {
                              pdFALSE, pdFALSE, portMAX_DELAY);
         if (wb & ML_EVT_SHUTDOWN_REQUEST) {
             ESP_LOGI(TAG, "Shutdown requested before WiFi, exiting");
+            xEventGroupSetBits(ml->events, ML_EVT_COORD_EXITED);
             vTaskDelete(NULL);
             return;
         }
@@ -2194,6 +2224,7 @@ void ml_coord_task(void *arg) {
             ESP_LOGI(TAG, "Running STUN probe...");
             /* Pre-resolve STUN servers (cached, only resolves once) */
             ml_stun_resolve_servers(ml);
+            if (ml_shutdown_requested(ml)) break;
             /* Reset retry state for fresh probe sequence */
             ml->stun_retry_count = 1;  /* First probe counts as attempt 1 */
             ml->stun_using_fallback = false;
@@ -2283,10 +2314,14 @@ void ml_coord_task(void *arg) {
             /* Signal DERP I/O task to connect (connection now owned by I/O task) */
             if (!ml->derp.connected) {
                 xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
-                /* Wait for DERP to connect (up to 15s) before continuing */
+                /* Wait for DERP to connect (up to 15s) or shutdown before continuing */
                 ESP_LOGI(TAG, "Waiting for DERP I/O task to connect...");
-                xEventGroupWaitBits(ml->events, ML_EVT_DERP_CONNECTED,
-                                    pdFALSE, pdTRUE, pdMS_TO_TICKS(15000));
+                EventBits_t db = xEventGroupWaitBits(ml->events,
+                                                     ML_EVT_DERP_CONNECTED | ML_EVT_SHUTDOWN_REQUEST,
+                                                     pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
+                if (db & ML_EVT_SHUTDOWN_REQUEST) {
+                    break;
+                }
             }
 
             /* Start streaming long-poll for incremental updates */
@@ -2554,14 +2589,23 @@ void ml_coord_task(void *arg) {
 
                 ml->state = ML_STATE_RECONNECTING;
 
-                /* Wait on command queue with backoff timeout (interruptible!) */
+                /* Wait on command queue with backoff timeout (interruptible by command or shutdown) */
                 ml_coord_cmd_t wake_cmd;
-                if (xQueueReceive(ml->coord_cmd_queue, &wake_cmd, pdMS_TO_TICKS(backoff_ms)) == pdTRUE) {
-                    if (wake_cmd == ML_CMD_DISCONNECT) {
-                        state = COORD_IDLE;
-                        ml->state = ML_STATE_IDLE;
+                uint32_t waited_ms = 0;
+                while (waited_ms < backoff_ms && !ml_shutdown_requested(ml)) {
+                    uint32_t step_ms = backoff_ms - waited_ms;
+                    if (step_ms > 100) step_ms = 100;
+                    if (xQueueReceive(ml->coord_cmd_queue, &wake_cmd, pdMS_TO_TICKS(step_ms)) == pdTRUE) {
+                        if (wake_cmd == ML_CMD_DISCONNECT) {
+                            state = COORD_IDLE;
+                            ml->state = ML_STATE_IDLE;
+                        }
                         break;
                     }
+                    waited_ms += step_ms;
+                }
+                if (ml_shutdown_requested(ml) || state == COORD_IDLE) {
+                    break;
                 }
 
                 reconnect_attempts++;
@@ -2582,6 +2626,12 @@ void ml_coord_task(void *arg) {
     }
 
     /* Cleanup */
+    if (s_server_extra_data) {
+        free(s_server_extra_data);
+        s_server_extra_data = NULL;
+        s_server_extra_data_len = 0;
+    }
+    s_has_node_key_challenge = false;
     if (ml->coord_sock >= 0) {
         ml_close_sock(ml->coord_sock);
         ml->coord_sock = -1;
@@ -2589,5 +2639,6 @@ void ml_coord_task(void *arg) {
     memset(&noise, 0, sizeof(noise));
 
     ESP_LOGI(TAG, "Coord task exiting");
+    xEventGroupSetBits(ml->events, ML_EVT_COORD_EXITED);
     vTaskDelete(NULL);
 }

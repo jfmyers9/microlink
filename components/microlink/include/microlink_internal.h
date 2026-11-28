@@ -181,6 +181,10 @@ typedef struct {
 #define ML_EVT_SHUTDOWN_REQUEST     BIT6
 #define ML_EVT_DERP_RECONNECT       BIT7
 #define ML_EVT_DERP_CONNECT_REQ     BIT8
+#define ML_EVT_NET_IO_EXITED        BIT9
+#define ML_EVT_DERP_TX_EXITED       BIT10
+#define ML_EVT_COORD_EXITED         BIT11
+#define ML_EVT_WG_MGR_EXITED        BIT12
 
 /* ============================================================================
  * Queue Message Types
@@ -350,6 +354,7 @@ struct microlink_s {
     TaskHandle_t derp_tx_task;
     TaskHandle_t coord_task;
     TaskHandle_t wg_mgr_task;
+    EventBits_t running_tasks_mask;     /* Exit bits expected on shutdown */
 
     /* Queues */
     QueueHandle_t derp_tx_queue;        /* -> derp_tx task */
@@ -379,6 +384,7 @@ struct microlink_s {
 
     /* Coordination socket (owned exclusively by coord task) */
     int coord_sock;
+    uint32_t coord_recv_timeout_ms;     /* Interruptible recv budget for coord_sock */
     uint32_t h2_next_stream_id;         /* Next H2 stream ID for endpoint updates (odd, starts at 7) */
 
     /* WireGuard netif (owned exclusively by wg_mgr task) */
@@ -537,6 +543,17 @@ esp_err_t ml_zerocopy_send(microlink_t *ml, const uint8_t *data, size_t len,
 /* Utility */
 uint64_t ml_get_time_ms(void);
 
+static inline bool ml_shutdown_requested(const microlink_t *ml) {
+    return ml && ml->events && (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) != 0;
+}
+
+static inline bool ml_sleep_interruptible(microlink_t *ml, uint32_t ms) {
+    if (!ml || !ml->events) return true;
+    EventBits_t bits = xEventGroupWaitBits(ml->events, ML_EVT_SHUTDOWN_REQUEST,
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(ms));
+    return (bits & ML_EVT_SHUTDOWN_REQUEST) != 0;
+}
+
 /* ============================================================================
  * Network Socket Wrappers — Route through AT sockets when cellular active
  *
@@ -672,6 +689,13 @@ static inline ssize_t ml_read_sock(int fd, void *buf, size_t len) {
 #define ml_write_sock   write
 #define ml_read_sock    read
 #endif /* CONFIG_ML_ENABLE_CELLULAR */
+
+/* Interruptible socket helpers (shared by coord and DERP tasks) */
+#include <sys/socket.h>
+int ml_wait_readable(microlink_t *ml, int sock, uint32_t timeout_ms);
+int ml_connect_interruptible(microlink_t *ml, int sock,
+                             const struct sockaddr *addr, socklen_t addrlen,
+                             uint32_t timeout_ms);
 
 /* PSRAM allocation helper */
 static inline void *ml_psram_malloc(size_t size) {

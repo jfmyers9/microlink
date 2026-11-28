@@ -125,7 +125,7 @@ esp_err_t microlink_rebind(microlink_t *ml);
 /**
  * @brief Stop and disconnect from Tailscale
  * @param ml Handle
- * @return ESP_OK on success
+ * @return ESP_OK on success, ESP_ERR_TIMEOUT if worker tasks did not exit in time
  *
  * Gracefully shuts down all tasks and closes connections.
  */
@@ -134,6 +134,9 @@ esp_err_t microlink_stop(microlink_t *ml);
 /**
  * @brief Destroy MicroLink instance and free all resources
  * @param ml Handle (NULL-safe)
+ *
+ * Skips freeing queues, event group, and context if worker tasks fail to exit
+ * during stop, preventing use-after-free and FreeRTOS list corruption.
  */
 void microlink_destroy(microlink_t *ml);
 

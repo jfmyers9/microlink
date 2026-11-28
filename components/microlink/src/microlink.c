@@ -17,6 +17,7 @@
 #include "cJSON.h"
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <fcntl.h>
 #include "lwip/sockets.h"
 
@@ -369,6 +370,10 @@ skip_bsd_socket:
 
     /* Create tasks */
     BaseType_t ret;
+    ml->running_tasks_mask = 0;
+    xEventGroupClearBits(ml->events,
+                         ML_EVT_SHUTDOWN_REQUEST | ML_EVT_NET_IO_EXITED |
+                         ML_EVT_DERP_TX_EXITED | ML_EVT_COORD_EXITED | ML_EVT_WG_MGR_EXITED);
 
     ret = xTaskCreatePinnedToCore(ml_net_io_task, "ml_net_io", ML_TASK_NET_IO_STACK,
                                    ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
@@ -376,6 +381,7 @@ skip_bsd_socket:
         ESP_LOGE(TAG, "Failed to create net_io task");
         return ESP_FAIL;
     }
+    ml->running_tasks_mask |= ML_EVT_NET_IO_EXITED;
 
     ret = xTaskCreatePinnedToCore(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
                                    ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
@@ -383,6 +389,7 @@ skip_bsd_socket:
         ESP_LOGE(TAG, "Failed to create derp_tx task");
         return ESP_FAIL;
     }
+    ml->running_tasks_mask |= ML_EVT_DERP_TX_EXITED;
 
     ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
                                    ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
@@ -390,6 +397,7 @@ skip_bsd_socket:
         ESP_LOGE(TAG, "Failed to create coord task");
         return ESP_FAIL;
     }
+    ml->running_tasks_mask |= ML_EVT_COORD_EXITED;
 
     ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr", ML_TASK_WG_MGR_STACK,
                                    ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
@@ -397,6 +405,7 @@ skip_bsd_socket:
         ESP_LOGE(TAG, "Failed to create wg_mgr task");
         return ESP_FAIL;
     }
+    ml->running_tasks_mask |= ML_EVT_WG_MGR_EXITED;
 
     /* WiFi is expected to be connected before microlink_start() is called.
      * Signal the event so coord/wg_mgr tasks proceed immediately. */
@@ -509,14 +518,30 @@ esp_err_t microlink_stop(microlink_t *ml) {
     if (!ml) return ESP_ERR_INVALID_ARG;
 
     ESP_LOGI(TAG, "Stopping...");
-    xEventGroupSetBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
+    if (ml->events) {
+        xEventGroupSetBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
+    }
+    if (ml->coord_cmd_queue) {
+        ml_coord_cmd_t cmd = ML_CMD_DISCONNECT;
+        xQueueSend(ml->coord_cmd_queue, &cmd, 0);
+    }
 
-    /* Wait for tasks to exit (they check ML_EVT_SHUTDOWN_REQUEST).
-     * Tasks call vTaskDelete(NULL) to self-delete, so we must NOT call
-     * vTaskDelete() on them again — that causes a crash in uxListRemove
-     * because the task's list node is already invalid. Just wait and
-     * NULL the handles. */
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    /* Wait until every started worker sets its exit bit before self-deleting.
+     * Deleting queues/events or freeing `ml` while any worker is still blocked
+     * on them corrupts FreeRTOS kernel lists. */
+    if (ml->events && ml->running_tasks_mask != 0) {
+        EventBits_t exited = xEventGroupWaitBits(ml->events, ml->running_tasks_mask,
+                                                 pdFALSE, pdTRUE, pdMS_TO_TICKS(10000));
+        EventBits_t missing = ml->running_tasks_mask & ~exited;
+        if (missing != 0) {
+            ESP_LOGE(TAG, "Timed out waiting for tasks to exit (missing mask=0x%lx)",
+                     (unsigned long)missing);
+            return ESP_ERR_TIMEOUT;
+        }
+        ml->running_tasks_mask = 0;
+        /* Allow IDLE tasks to reclaim self-deleted TCBs/stacks. */
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
 
     ml->net_io_task = NULL;
     ml->derp_tx_task = NULL;
@@ -546,7 +571,12 @@ esp_err_t microlink_stop(microlink_t *ml) {
 void microlink_destroy(microlink_t *ml) {
     if (!ml) return;
 
-    microlink_stop(ml);
+    if (ml->running_tasks_mask != 0 || ml->state != ML_STATE_IDLE) {
+        if (microlink_stop(ml) != ESP_OK || ml->running_tasks_mask != 0) {
+            ESP_LOGE(TAG, "Refusing to destroy context while worker tasks are still running");
+            return;
+        }
+    }
 
     /* Deinitialize peer NVS */
     ml_peer_nvs_deinit();
@@ -557,13 +587,33 @@ void microlink_destroy(microlink_t *ml) {
         ml->config_httpd = NULL;
     }
 
-    /* Delete queues */
-    if (ml->derp_tx_queue) vQueueDelete(ml->derp_tx_queue);
-    if (ml->disco_rx_queue) vQueueDelete(ml->disco_rx_queue);
-    if (ml->wg_rx_queue) vQueueDelete(ml->wg_rx_queue);
-    if (ml->stun_rx_queue) vQueueDelete(ml->stun_rx_queue);
+    /* Drain heap-allocated payloads before deleting queues */
+    if (ml->derp_tx_queue) {
+        ml_derp_tx_item_t item;
+        while (xQueueReceive(ml->derp_tx_queue, &item, 0) == pdTRUE) free(item.data);
+        vQueueDelete(ml->derp_tx_queue);
+    }
+    if (ml->disco_rx_queue) {
+        ml_rx_packet_t pkt;
+        while (xQueueReceive(ml->disco_rx_queue, &pkt, 0) == pdTRUE) free(pkt.data);
+        vQueueDelete(ml->disco_rx_queue);
+    }
+    if (ml->wg_rx_queue) {
+        ml_rx_packet_t pkt;
+        while (xQueueReceive(ml->wg_rx_queue, &pkt, 0) == pdTRUE) free(pkt.data);
+        vQueueDelete(ml->wg_rx_queue);
+    }
+    if (ml->stun_rx_queue) {
+        ml_rx_packet_t pkt;
+        while (xQueueReceive(ml->stun_rx_queue, &pkt, 0) == pdTRUE) free(pkt.data);
+        vQueueDelete(ml->stun_rx_queue);
+    }
     if (ml->coord_cmd_queue) vQueueDelete(ml->coord_cmd_queue);
-    if (ml->peer_update_queue) vQueueDelete(ml->peer_update_queue);
+    if (ml->peer_update_queue) {
+        ml_peer_update_t *update = NULL;
+        while (xQueueReceive(ml->peer_update_queue, &update, 0) == pdTRUE) free(update);
+        vQueueDelete(ml->peer_update_queue);
+    }
 
     /* Delete event group */
     if (ml->events) vEventGroupDelete(ml->events);
@@ -696,6 +746,94 @@ const char *microlink_imei_device_name(void) {
 
 uint64_t ml_get_time_ms(void) {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+int ml_wait_readable(microlink_t *ml, int sock, uint32_t timeout_ms) {
+    if (ml_shutdown_requested(ml)) {
+        errno = ECANCELED;
+        return -1;
+    }
+    uint64_t deadline = ml_get_time_ms() + timeout_ms;
+    while (true) {
+        if (ml_shutdown_requested(ml)) {
+            errno = ECANCELED;
+            return -1;
+        }
+        uint64_t now = ml_get_time_ms();
+        if (now >= deadline) {
+            errno = EAGAIN;
+            return 0;
+        }
+        uint32_t slice = (uint32_t)(deadline - now);
+        if (slice > 200) slice = 200;
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        struct timeval tv = { .tv_sec = slice / 1000, .tv_usec = (slice % 1000) * 1000 };
+        int sel = ml_select_fds(sock + 1, &rfds, NULL, NULL, &tv);
+        if (sel > 0) return 1;
+        if (sel < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+    }
+}
+
+int ml_connect_interruptible(microlink_t *ml, int sock,
+                             const struct sockaddr *addr, socklen_t addrlen,
+                             uint32_t timeout_ms) {
+    if (ml_shutdown_requested(ml)) {
+        errno = ECANCELED;
+        return -1;
+    }
+    if (ml_at_socket_is_at_fd(sock)) {
+        return ml_connect(sock, addr, addrlen);
+    }
+
+    int orig_flags = ml_fcntl(sock, F_GETFL, 0);
+    if (orig_flags < 0 || ml_fcntl(sock, F_SETFL, orig_flags | O_NONBLOCK) < 0) {
+        return ml_connect(sock, addr, addrlen);
+    }
+
+    int ret = ml_connect(sock, addr, addrlen);
+    if (ret < 0 && errno == EINPROGRESS) {
+        uint64_t deadline = ml_get_time_ms() + timeout_ms;
+        ret = -1;
+        while (!ml_shutdown_requested(ml)) {
+            uint64_t now = ml_get_time_ms();
+            if (now >= deadline) {
+                errno = ETIMEDOUT;
+                break;
+            }
+            uint32_t slice = (uint32_t)(deadline - now);
+            if (slice > 200) slice = 200;
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(sock, &wfds);
+            struct timeval tv = { .tv_sec = slice / 1000, .tv_usec = (slice % 1000) * 1000 };
+            int sel = ml_select_fds(sock + 1, NULL, &wfds, NULL, &tv);
+            if (sel == 0) continue;
+            if (sel < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+                ret = 0;
+            } else {
+                errno = so_err ? so_err : EIO;
+            }
+            break;
+        }
+        if (ml_shutdown_requested(ml) && ret < 0) {
+            errno = ECANCELED;
+        }
+    }
+
+    ml_fcntl(sock, F_SETFL, orig_flags);
+    return ret;
 }
 
 /* ============================================================================
